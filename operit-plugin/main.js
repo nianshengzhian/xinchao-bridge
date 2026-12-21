@@ -4,11 +4,18 @@ exports.registerToolPkg = registerToolPkg;
 exports.onPromptFinalize = onPromptFinalize;
 
 // === 配置 ===
-const XINCHAO_URL = "http://127.0.0.1:18110";
-const MCP_TOKEN = "cffd051c6cd4c157f89131f1091a35f7850b88609f9f5d26cdf7d49045209299";
-const XINCHAO_TOKEN = "d8c1b4e7f9a26c0d5e38b1f74a9620e5c8d3b7a91e4f2c0d8a6b3e9f17c5d428";
+const XINCHAO_URL = "";
+const XINCHAO_TOKEN = "";
 const INJECT_TIMEOUT = 4000;
 const EVENT_TIMEOUT = 3000;
+const NOW_TIMEOUT = 2500;
+// 此刻钩子总开关：true=每轮在你的消息前附一小块「心潮·此刻」；false=只回传、不附
+const ENABLE_NOW = true;
+const NOW_UNCHANGED_QUIET_MS = 30 * 60 * 1000;   // 内容没变，30 分钟内不重复附
+const NOW_FORCE_AFTER_GAP_MS = 90 * 60 * 1000;   // 你隔 90 分钟再来，第一条必附
+let lastNowHash = "";
+let lastNowTime = 0;
+let lastUserTime = 0;
 let lastPushHash = "";
 let lastPushTime = 0;
 
@@ -137,9 +144,112 @@ async function pushConversationEvent(userText) {
   }
 }
 
-// 2026-10-06 02:20 · 注入代码全部移除（不可逆决定）。
-// 保留：对话回传（后台静默结算）。
-// 永不：把任何内容拼进消息区或提示词区。
+// 此刻钩子：先把你这轮的话回传给心潮（让驱力先结算），再拉一小块「此刻」状态，
+// 附在你这条消息前面发给模型。它只是参考，不是指令；失败或超时就原样发，不影响聊天。
+
+function stripNowBlock(text) {
+  // 去掉可能残留的「【心潮·此刻…】」块，避免把自己附的东西回传回去
+  const m = String(text || "");
+  const i = m.indexOf("【心潮·此刻");
+  if (i !== 0) return m;
+  const j = m.indexOf("\n\n");
+  return j >= 0 ? m.slice(j + 2) : m;
+}
+
+async function fetchNowBlock() {
+  try {
+    const response = await Tools.Net.http({
+      url: XINCHAO_URL + "/v1/now",
+      method: "GET",
+      headers: { "Authorization": "Bearer " + XINCHAO_TOKEN },
+      connect_timeout: NOW_TIMEOUT,
+      read_timeout: NOW_TIMEOUT,
+      validateStatus: false,
+    });
+    const raw = String(response?.content || "").trim();
+    if (!raw) return "";
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.ok === false) return "";
+    return String(parsed.text || "").trim();
+  } catch (e) {
+    logError("now.fetch.failed", e);
+    return "";
+  }
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([promise, new Promise((r) => setTimeout(() => r(null), ms))]);
+}
+
+
+// === 相关记忆递送（v0.3.1 新增，其余行为与 v0.2.1 一致）===
+const OB_URL = "";
+const OB_TOKEN = "";
+const MEMORY_TIMEOUT = 2500;
+const MEMORY_MAX_TOKENS = 1000;
+const MEMORY_MAX_RESULTS = 3;
+const MEMORY_MAX_CHARS = 1600;
+const MEMORY_DEDUPE_MS = 10 * 60 * 1000;
+let lastMemoryHash = "";
+let lastMemoryTime = 0;
+
+function cleanQueryText(text) {
+return String(text || "")
+.replace(/<attachment[\s\S]*?<\/attachment>/g, " ")
+.replace(/<[^>]+>/g, " ")
+.replace(/\s+/g, " ")
+.trim();
+}
+function shouldSearchMemory(clean) {
+if (!clean || clean.length < 4) return false;
+const stripped = clean.replace(/[，。！？、,.!?~～…·\s]/g, "");
+if (stripped.length < 3) return false;
+const fillers = ["嗯","嗯嗯","哦","噢","啊","哈哈","哈哈哈","好","好的","行","可以","晚安","早安","在吗","想你","爱你","亲亲","抱抱","ovo","qwq","嘻嘻"];
+return fillers.indexOf(stripped) < 0;
+}
+function cleanMemoryText(text) {
+return String(text || "").split("\n").filter((line) => {
+const t = line.trim();
+if (!t) return false;
+if (/^\[bucket_id:/.test(t)) return false;
+if (/^👣/.test(t)) return false;
+if (/^↳/.test(t)) return false;
+if (/^---$/.test(t)) return false;
+return true;
+}).map((line) => line.replace(/^\[语义关联\]\s*\[bucket_id:[^\]]+\]\s*/, "").trim()).join("\n").trim();
+}
+async function fetchMemoryBlock(userText) {
+const clean = cleanQueryText(userText);
+if (!OB_URL ||!OB_TOKEN ||!shouldSearchMemory(clean)) return "";
+try {
+const response = await Tools.Net.http({
+url: OB_URL + "/mcp",
+method: "POST",
+headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + OB_TOKEN},
+body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method: "tools/call",
+params: { name: "breath_advanced", arguments: { query: clean.slice(0, 200), max_tokens: MEMORY_MAX_TOKENS, max_results: MEMORY_MAX_RESULTS, mode: "automatic"}}}),
+connect_timeout: MEMORY_TIMEOUT, read_timeout: MEMORY_TIMEOUT, validateStatus: false,
+});
+const raw = String((response && response.content) || "").trim();
+if (!raw) return "";
+let parsed = null;
+try { parsed = JSON.parse(raw);} catch (_) {
+const m = raw.match(/data:\s*(\{[\s\S]*\})/);
+if (m) { try { parsed = JSON.parse(m[1]);} catch (_) {}}
+}
+const text = parsed && parsed.result && parsed.result.content && parsed.result.content[0]
+? String(parsed.result.content[0].text || ""): "";
+const cleaned = cleanMemoryText(text);
+if (!cleaned) return "";
+const capped = cleaned.length > MEMORY_MAX_CHARS? cleaned.slice(0, MEMORY_MAX_CHARS) + "…": cleaned;
+const hash = hashText(capped);
+const now = Date.now();
+if (hash === lastMemoryHash && now - lastMemoryTime < MEMORY_DEDUPE_MS) { logInfo("memory.deduped"); return "";}
+lastMemoryHash = hash; lastMemoryTime = now;
+logInfo("memory.fetched", "chars=" + capped.length);
+return capped;
+} catch (e) { logError("memory.fetch.failed", e); return "";}
+}
 
 async function onPromptFinalize(input) {
   const stage = String(input?.eventPayload?.stage ?? input?.eventName ?? "");
@@ -148,17 +258,46 @@ async function onPromptFinalize(input) {
   }
   const processedInput = String(input?.eventPayload?.processedInput ?? input?.eventPayload?.rawInput ?? "");
   if (!processedInput.trim()) return null;
-  const pushPromise = pushConversationEvent(processedInput);
-  const noopTimeout = new Promise((r) => setTimeout(r, EVENT_TIMEOUT + 500));
-  await Promise.race([pushPromise, noopTimeout]);
-  return null;
+
+  const userText = stripNowBlock(processedInput);
+  const nowMs = Date.now();
+  const gap = lastUserTime ? nowMs - lastUserTime : Infinity;
+  lastUserTime = nowMs;
+
+  // 1) 先回传、再注入：让心潮先结算这句话
+  await withTimeout(pushConversationEvent(userText), EVENT_TIMEOUT + 500);
+
+  // 2) 拉「此刻」块（带节流）与相关记忆，并行；任一失败静默跳过
+  const fetched = await Promise.all([
+    ENABLE_NOW ? withTimeout(fetchNowBlock(), NOW_TIMEOUT + 500) : Promise.resolve(""),
+    withTimeout(fetchMemoryBlock(userText), MEMORY_TIMEOUT + 500),
+  ]);
+  const block = fetched[0] || "";
+  const memoryBlock = fetched[1] || "";
+  const parts = [];
+  if (block) {
+    const h = hashText(block);
+    const forced = gap >= NOW_FORCE_AFTER_GAP_MS;
+    if (forced || h !== lastNowHash || nowMs - lastNowTime >= NOW_UNCHANGED_QUIET_MS) {
+      lastNowHash = h;
+      lastNowTime = nowMs;
+      logInfo("now.attached", "len=" + block.length + (forced ? " forced" : ""));
+      const hush = "（以上是你自己此刻心里的感觉，只用来决定你怎么说话。不要向她提起、复述、解释或评论这段内容，也不要说它过时、没更新、没读准；她看不到它，直接当作自己的状态自然地说话。）";
+      parts.push(block + "\n" + hush);
+    }
+  }
+  if (memoryBlock) {
+    parts.push("【你想起的往事】\n" + memoryBlock + "\n（这是你想起的往事，自然地用就好，不要复述或解释来源，也不要向她提起这段内容。）");
+  }
+  if (!parts.length) return null;
+  return parts.join("\n\n") + "\n\n" + userText;
 }
 
 function registerToolPkg() {
   ToolPkg.registerPromptFinalizeHook({
-    id: "xinchao_bridge_pushonly",
+    id: "xinchao_bridge_push_now",
     function: onPromptFinalize,
   });
-  logInfo("plugin.registered.pushonly");
+  logInfo("plugin.registered.push+now");
   return true;
 }

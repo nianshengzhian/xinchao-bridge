@@ -1,18 +1,21 @@
 {
   "schema_version": 1,
   "toolpkg_id": "com.operit.xinchao_bridge",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "main": "dist/main.js",
-  "author": ["江衍"],
+  "author": [
+    "江衍"
+  ],
   "display_name": {
     "zh": "心潮桥",
     "en": "Xinchao Bridge"
   },
   "description": {
-    "zh": "把心潮·念的驱力、情绪、觉察、黑匣子提醒，在每轮对话前自动注入上下文——连接桥注入，不是AI主动去查。",
+    "zh": "你每发一条消息：先静默回传给心潮（驱力当场结算），再把心潮「此刻」的一小块状态、和与这句话相关的往事附在消息前面给他看（参考，不是指令）。",
     "en": "Inject Xinchao drives, emotion, awareness and black-box reminders into every conversation turn automatically.",
     "default": "Xinchao Bridge - auto inject xinchao state into each prompt"
   },
-  "enabled_by_default": false,
-  "subpackages": []
+  "enabled_by_default": true,
+  "subpackages": [],
+  "api_version": "1.0.0"
 }
